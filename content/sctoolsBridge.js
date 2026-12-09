@@ -24,8 +24,13 @@
 // del CCU), con la sesión del usuario: solo comprueba que hay sesión, no lee nada más de su cuenta. La cesta no es una compra: pagar lo hace el usuario en RSI.
 // error: 'signed-out' (sin sesión en RSI) · 'store' (no se pudo leer la tienda) · 'invalid' · 'failed'.
 // reason de cada CCU: 'unavailable' (RSI no lo vende ahora) · 'failed'.
+//
+// La página solo ve 'failed'; lo que de verdad falló se cuenta a tool-sc-api (POST /report, ver shared/report.js): cualquier
+// operación que falle aquí, la cesta cuando no es por falta de sesión, cada CCU que falla por algo que no es "RSI no lo vende",
+// y los catch de quitar una copia vieja del puente. 'signed-out', 'not-found' y 'unavailable' son respuestas, no fallos.
 import { STORAGE_KEYS, getAutoSync, setAutoSync, getSnapshot } from '../shared/autoSync.js'
 import { CART_PORT, MAX_CART_ITEMS } from '../shared/cart.js'
+import { reportUrlFor, sendReport, toReport } from '../shared/report.js'
 
 const FROM_WEB = 'guildswarm-sctools'
 const FROM_EXTENSION = 'guildswarm-hangar-extension'
@@ -37,6 +42,27 @@ const PLEDGE_HASH = /^[0-9a-f]{64}$/
 const FIND_REASONS = ['not-found', 'signed-out']
 
 const post = (message) => window.postMessage({ source: FROM_EXTENSION, protocol: PROTOCOL, ...message }, window.location.origin)
+
+// La versión se lee al cargar: una copia que se quedó de antes de una actualización ya no puede preguntársela a Chrome.
+const VERSION = chrome.runtime.getManifest().version
+const REPORT_URL = reportUrlFor(window.location.hostname)
+// Por página cargada: un mismo fallo se cuenta una vez, y como mucho diez (la API admite diez por minuto de cada cliente).
+const MAX_REPORTS = 10
+const reported = new Set()
+
+const report = (kind, error) => {
+  const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error ?? '')
+  console.warn(`GuildSwarm ${kind}:`, error)
+  const key = `${kind}|${message}`
+  if (!REPORT_URL || reported.has(key) || reported.size >= MAX_REPORTS) return
+  const body = toReport({ errorId: crypto.randomUUID(), kind, message, version: VERSION, route: window.location.pathname })
+  if (!body) return
+  reported.add(key)
+  sendReport(REPORT_URL, body)
+}
+
+// 'addToCart' → 'add-to-cart': el kind del contrato va en minúsculas
+const kindOf = (type) => `bridge.${type.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`
 
 const handlers = {
   ping: async () => ({ version: chrome.runtime.getManifest().version, autoSync: await getAutoSync(), features: FEATURES }),
@@ -57,7 +83,7 @@ const handlers = {
       pledgeHash: pledge,
       productType: typeof productType === 'string' ? productType : null
     })
-    if (!reply || reply.error) throw new Error('failed')
+    if (!reply || reply.error) throw new Error(reply?.message || 'the background gave no answer')
     if (reply.found === true) return { found: true, reason: null }
     return { found: false, reason: FIND_REASONS.includes(reply.reason) ? reply.reason : 'not-found' }
   },
@@ -70,15 +96,17 @@ const handlers = {
       const port = chrome.runtime.connect({ name: CART_PORT })
       port.onMessage.addListener((message) => {
         if (message?.type === 'item') {
+          if (message.result?.reason === 'failed') report('cart.item', message.result.detail || 'failed')
           post({ event: 'cartItem', request: id, result: result(message.result) })
         } else if (message?.type === 'done') {
           port.disconnect()
+          if (message.error && message.error !== 'signed-out') report(`cart.${CART_ERRORS.includes(message.error) ? message.error : 'failed'}`, message.detail || message.error)
           if (message.error) resolve({ error: CART_ERRORS.includes(message.error) ? message.error : 'failed' })
           else resolve({ results: Array.isArray(message.results) ? message.results.map(result) : [], cartOpened: message.cartOpened === true })
         }
       })
       // el background se cayó o la extensión se recargó a medias
-      port.onDisconnect.addListener(() => reject(new Error('failed')))
+      port.onDisconnect.addListener(() => reject(new Error('the cart port closed before it finished')))
       port.postMessage({ type: 'addToCart', items: asked, openCart: openCart === true })
     })
   }
@@ -106,6 +134,7 @@ const onMessage = async (event) => {
   try {
     post({ id: request.id, ok: true, ...(await handler(request)) })
   } catch (error) {
+    report(kindOf(request.type), error)
     post({ id: request.id, ok: false, error: 'failed' })
   }
 }
@@ -123,13 +152,15 @@ const onStorageChanged = (changes, area) => {
 
 function stop () {
   window.removeEventListener('message', onMessage)
-  try { chrome.storage.onChanged.removeListener(onStorageChanged) } catch (error) { /* la extensión de esta copia ya no existe */ }
+  // Falla cuando la extensión de esta copia ya no existe (se actualizó o se recargó con la pestaña abierta)
+  try { chrome.storage.onChanged.removeListener(onStorageChanged) } catch (error) { report('bridge.stop', error) }
 }
 
 // El background inyecta este script en las pestañas de SC Tools que ya estaban abiertas al instalar o actualizar la extensión
 // (ver background/index.js). Nunca responden dos a la vez: una copia de esta misma carga ya puesta en la página se quita aquí, y
 // la de una versión anterior (Chrome la deja en otro mundo aislado, donde esto no llega) se retira sola al primer mensaje (onMessage).
-try { globalThis.__guildswarmBridgeStop?.() } catch (error) { /* la copia anterior era de una versión que ya no existe */ }
+// (Falla si la copia anterior era de una versión que ya no existe.)
+try { globalThis.__guildswarmBridgeStop?.() } catch (error) { report('bridge.replace', error) }
 window.addEventListener('message', onMessage)
 chrome.storage.onChanged.addListener(onStorageChanged)
 globalThis.__guildswarmBridgeStop = stop

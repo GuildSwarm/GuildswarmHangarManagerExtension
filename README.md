@@ -10,6 +10,8 @@ Discover the new Google Chrome extension that will take your Roberts Space Indus
 
 🔐 Full Custody of your data: We want you to feel secure using our extension. With Hangar Manager, you have absolute control over your data. We neither store nor share private information; your safety is our top priority.
 
+🧾 Error Reports: When something the extension does for SC Tools fails, it sends GuildSwarm a short report so we can fix it: what failed, the error message, the extension's version and the SC Tools page. Never anything from your account, and no IP address or browser details are kept.
+
 🚀 Enhance Your Star Citizen Experience: By using this extension, you not only optimize your fleet management but also contribute to creating a safer and privacy-conscious community.
 
 👁️ Total Transparency: We share with you the public GitHub repository with the code of our extension

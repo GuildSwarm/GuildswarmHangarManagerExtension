@@ -55,14 +55,17 @@ const send = (path, body, rsiToken, csrf) => fetch(baseUrlRsi + path, {
 const json = (response) => response.json().catch(() => null)
 const first = (body) => (Array.isArray(body) ? body[0] : body)
 
-// unavailable: RSI no vende ese CCU ahora (se acabó el Warbond, la nave salió de la tienda…) · failed: cualquier otra cosa
+// unavailable: RSI no vende ese CCU ahora (se acabó el Warbond, la nave salió de la tienda…) · failed: cualquier otra cosa, con
+// `detail` (qué paso falló y qué dijo RSI) para el informe que el puente manda a tool-sc-api. La página no lo recibe.
+const failed = (detail) => ({ reason: 'failed', detail })
 const graphqlRefusal = (body) => {
   const error = first(body)?.errors?.[0]
   if (!error) return null
   const code = error.code ?? error.extensions?.code
-  return code === 'TyCartValidationException' || /not available/i.test(error.message ?? '') ? 'unavailable' : 'failed'
+  if (code === 'TyCartValidationException' || /not available/i.test(error.message ?? '')) return { reason: 'unavailable' }
+  return failed(`addToCart refused: ${[code, error.message].filter(Boolean).join(' ') || 'no message'}`)
 }
-const restRefusal = (body) => (body && body.success === 0 ? 'failed' : null)
+const restRefusal = (step, body) => (body && body.success === 0 ? failed(`${step} refused: ${[body.code, body.msg].filter(Boolean).join(' ') || 'success 0'}`) : null)
 
 // ¿Hay alguien con sesión en RSI en este navegador? La cookie Rsi-Token también la tiene quien solo visita la web.
 export const signedIn = async (rsiToken) => {
@@ -77,13 +80,16 @@ const readCsrf = async (rsiToken) => {
     cache: 'no-store',
     headers: { accept: 'text/html', 'x-rsi-token': rsiToken }
   })
-  return response.ok ? csrfFrom(await response.text()) : null
+  if (!response.ok) return { detail: `cart page answered HTTP ${response.status}` }
+  const csrf = csrfFrom(await response.text())
+  return csrf ? { csrf } : { detail: 'cart page has no csrf-token' }
 }
 
+// null si el CCU entró; si no, { reason, detail? }
 const addOne = async (rsiToken, csrf, { fromShipId, toShipId, toSkuId }) => {
   const context = await send('/api/ship-upgrades/setContextToken', { fromShipId, toShipId, toSkuId, pledgeId: null }, rsiToken, csrf)
-  if (!context.ok) return 'failed'
-  const contextRefusal = restRefusal(await json(context))
+  if (!context.ok) return failed(`setContextToken answered HTTP ${context.status}`)
+  const contextRefusal = restRefusal('setContextToken', await json(context))
   if (contextRefusal) return contextRefusal
 
   const created = await send('/pledge-store/api/upgrade/v2/graphql', [{
@@ -91,37 +97,37 @@ const addOne = async (rsiToken, csrf, { fromShipId, toShipId, toSkuId }) => {
     variables: { from: fromShipId, to: toSkuId },
     query: 'mutation addToCart($from: Int!, $to: Int!) { addToCart(from: $from, to: $to) { jwt } }'
   }], rsiToken, csrf)
-  if (!created.ok) return 'failed'
+  if (!created.ok) return failed(`addToCart answered HTTP ${created.status}`)
   const body = await json(created)
   const refusal = graphqlRefusal(body)
   if (refusal) return refusal
   const jwt = first(body)?.data?.addToCart?.jwt
-  if (typeof jwt !== 'string' || !jwt) return 'failed'
+  if (typeof jwt !== 'string' || !jwt) return failed('addToCart gave no jwt')
 
   const redeemed = await send('/api/store/v2/cart/token', { jwt }, rsiToken, csrf)
-  if (!redeemed.ok) return 'failed'
-  return restRefusal(await json(redeemed))
+  if (!redeemed.ok) return failed(`cart/token answered HTTP ${redeemed.status}`)
+  return restRefusal('cart/token', await json(redeemed))
 }
 
-// Devuelve { error } si no se puede ni empezar ('signed-out' | 'store'), o { results: [{ id, ok, reason }] }.
+// Devuelve { error } si no se puede ni empezar ('signed-out' | 'store', este con `detail`), o { results: [{ id, ok, reason, detail? }] }.
 // `onItem` recibe cada resultado según llega, para que la página vaya marcando los CCU; `stopped` corta la lista si la
 // página ya no escucha (se cerró la pestaña).
 export const addCcusToCart = async (rsiToken, items, onItem = () => {}, stopped = () => false) => {
   if (!rsiToken || !(await signedIn(rsiToken))) return { error: 'signed-out' }
-  const csrf = await readCsrf(rsiToken)
-  if (!csrf) return { error: 'store' }
+  const { csrf, detail } = await readCsrf(rsiToken)
+  if (!csrf) return { error: 'store', detail }
 
   const results = []
   for (const item of items) {
     if (stopped()) break
-    let reason
+    let refusal
     try {
-      reason = await addOne(rsiToken, csrf, item)
+      refusal = await addOne(rsiToken, csrf, item)
     } catch (error) {
       console.warn('No se pudo añadir un CCU a la cesta:', error)
-      reason = 'failed'
+      refusal = failed(`${error?.name ?? 'Error'}: ${error?.message ?? error}`)
     }
-    const result = reason ? { id: item.id, ok: false, reason } : { id: item.id, ok: true, reason: null }
+    const result = refusal ? { id: item.id, ok: false, ...refusal } : { id: item.id, ok: true, reason: null }
     results.push(result)
     onItem(result)
   }

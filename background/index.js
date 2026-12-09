@@ -231,7 +231,8 @@ chrome.runtime.onConnect.addListener((port) => {
       tell({ type: 'done', ...outcome, cartOpened })
     } catch (error) {
       console.error('Error al añadir CCU a la cesta de RSI:', error)
-      tell({ type: 'done', error: 'failed' })
+      // detail: para el informe que el puente manda a tool-sc-api; a la página solo le llega 'failed'
+      tell({ type: 'done', error: 'failed', detail: `${error?.name ?? 'Error'}: ${error?.message ?? error}` })
     }
   })
 })
